@@ -13,14 +13,50 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Kept here, not in a script: the Claude plugin directory refuses script files
+      # from organizations it hasn't verified.
       - name: Build downloads
-        run: bash scripts/package.sh
+        shell: bash
+        run: |
+          set -euo pipefail
+          dist="$PWD/dist"
+
+          # Claude and ChatGPT read different manifests; a release must not ship them out of step.
+          chatgpt_version="$(jq -r .version plugin.json)"
+          claude_version="$(jq -r .version .claude-plugin/plugin.json)"
+          if [ "$chatgpt_version" != "$claude_version" ]; then
+            echo "plugin.json is $chatgpt_version but .claude-plugin/plugin.json is $claude_version" >&2
+            exit 1
+          fi
+
+          rm -rf "$dist"
+          mkdir -p "$dist/skills"
+
+          instructions="$dist/polt-instructions.md"
+          cat > "$instructions" <<'EOF'
+          # Polt TMS workflows
+
+          You are connected to Polt TMS, a freight brokerage platform, and Polt Tracker live tracking through the Polt TMS connector. Every call runs as the signed-in user with that user's permissions. Polt Tracker is read-only. Before any change in Polt TMS, state exactly what will change and wait for the user's explicit confirmation.
+
+          EOF
+
+          for dir in skills/*/; do
+            name="$(basename "$dir")"
+            (cd "$dir" && zip -qr "$dist/skills/$name.zip" .)
+
+            # Drop the YAML frontmatter; the body is the instructions.
+            awk 'BEGIN { fm = 0 } NR == 1 && /^---$/ { fm = 1; next } fm && /^---$/ { fm = 0; next } !fm' "$dir/SKILL.md" >> "$instructions"
+            printf '\n' >> "$instructions"
+          done
+
+          zip -qr "$dist/polt-tms-chatgpt.zip" plugin.json mcp.json skills assets LICENSE
+          echo "Built $(ls "$dist/skills" | wc -l | tr -d ' ') skill zips, polt-instructions.md and polt-tms-chatgpt.zip"
 
       - name: Publish release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" \
-            --title "$GITHUB_REF_NAME" \
-            --notes "The ChatGPT plugin package, single skill zips and the instructions file for Gemini. Claude installs the plugin straight from this repository." \
-            dist/polt-tms-chatgpt.zip dist/skills/*.zip dist/polt-instructions.md
+        uses: softprops/action-gh-release@v2
+        with:
+          body: The ChatGPT plugin package, single skill zips and the instructions file for Gemini. Claude installs the plugin straight from this repository.
+          files: |
+            dist/polt-tms-chatgpt.zip
+            dist/skills/*.zip
+            dist/polt-instructions.md
